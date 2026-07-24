@@ -6,7 +6,7 @@ LIBDIR = ${PREFIX}/lib
 SHAREDIR = ${PREFIX}/share
 INCLUDEDIR = ${PREFIX}/include
 PKGCONFIGDIR = ${LIBDIR}/pkgconfig
-USB_IDS_PATH = ${SHAREDIR}/hwdata/usb.ids
+USB_IDS_PATH = /nonexistent
 XCFLAGS = ${CPPFLAGS} ${CFLAGS} -std=c99 -fPIC -D_XOPEN_SOURCE=700 \
 		  -DUSB_IDS_PATH=\"${USB_IDS_PATH}\" \
 		  -Wall -Wextra -Wpedantic -Wmissing-prototypes -Wstrict-prototypes \

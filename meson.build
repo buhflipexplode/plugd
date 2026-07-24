@@ -3,7 +3,7 @@
 project(
     'libudev-zero',
     'c',
-    version: '1.0.4',
+    version: '1.0.5',
     license: 'ISC',
     meson_version: '>=0.60.0',
     default_options: [
@@ -17,7 +17,7 @@ cc = meson.get_compiler('c')
 
 usb_ids_path = get_option('usb-ids-path')
 if usb_ids_path == ''
-    usb_ids_path = get_option('prefix') / get_option('datadir') / 'hwdata' / 'usb.ids'
+    usb_ids_path = '/nonexistent'
 endif
 
 add_project_arguments(
@@ -62,13 +62,13 @@ libudev = library(
     install: true,
 )
 
-install_headers(
-    configure_file(
-        input: 'udev.h',
-        output: 'libudev.h',
-        copy: true,
-    ),
+libudev_header = configure_file(
+    input: 'udev.h',
+    output: 'libudev.h',
+    copy: true,
 )
+
+install_headers(libudev_header)
 
 pkg = import('pkgconfig')
 pkg.generate(
@@ -79,3 +79,11 @@ pkg.generate(
     url: 'https://github.com/illiliti/libudev-zero',
     version: '251',
 )
+
+test_plugd = executable(
+    'test_plugd',
+    files('tests/test_plugd.c'),
+    link_with: libudev,
+    build_by_default: false,
+)
+test('plugd', test_plugd)

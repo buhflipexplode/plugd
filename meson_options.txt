@@ -10,6 +10,6 @@ option(
 option(
     'usb-ids-path',
     type: 'string',
-    value: '',
-    description: 'Path to the usb.ids database (default: <prefix>/<datadir>/hwdata/usb.ids)',
+    value: '/nonexistent',
+    description: 'Path to the usb.ids database (disabled by default per ADR 0025 D15)',
 )
