@@ -21,6 +21,7 @@
 #include <string.h>
 #include <limits.h>
 #include <fnmatch.h>
+#include <sys/stat.h>
 
 #include "udev.h"
 #include "udev_list.h"
@@ -32,6 +33,7 @@ struct udev_enumerate {
     struct udev_list_entry property_match;
     struct udev_list_entry sysattr_match;
     struct udev_list_entry sysname_match;
+    struct udev_list_entry parent_match;
     struct udev_list_entry devices;
     struct udev *udev;
     int refcount;
@@ -72,9 +74,21 @@ int udev_enumerate_add_match_sysname(struct udev_enumerate *udev_enumerate, cons
     return 0;
 }
 
-/* XXX NOT IMPLEMENTED */ int udev_enumerate_add_match_parent(struct udev_enumerate *udev_enumerate, struct udev_device *parent)
+int udev_enumerate_add_match_parent(struct udev_enumerate *udev_enumerate, struct udev_device *parent)
 {
-    return 0;
+    const char *syspath;
+
+    if (!udev_enumerate || !parent) {
+        return -1;
+    }
+
+    syspath = udev_device_get_syspath(parent);
+
+    if (!syspath) {
+        return -1;
+    }
+
+    return !!udev_list_entry_add(&udev_enumerate->parent_match, syspath, NULL, 0) - 1;
 }
 
 /* XXX NOT IMPLEMENTED */ int udev_enumerate_add_match_is_initialized(struct udev_enumerate *udev_enumerate)
@@ -223,11 +237,53 @@ static int filter_sysattr(struct udev_enumerate *udev_enumerate, struct udev_dev
     return 1;
 }
 
+static int filter_parent(struct udev_enumerate *udev_enumerate, struct udev_device *udev_device)
+{
+    struct udev_list_entry *list_entry;
+    const char *syspath, *parent;
+    size_t len;
+
+    list_entry = udev_list_entry_get_next(&udev_enumerate->parent_match);
+
+    if (!list_entry) {
+        return 1;
+    }
+
+    syspath = udev_device_get_syspath(udev_device);
+
+    if (!syspath) {
+        return 0;
+    }
+
+    while (list_entry) {
+        parent = udev_list_entry_get_name(list_entry);
+        len = strlen(parent);
+
+        if (strncmp(syspath, parent, len) == 0 &&
+            (syspath[len] == '\0' || syspath[len] == '/')) {
+            return 1;
+        }
+
+        list_entry = udev_list_entry_get_next(list_entry);
+    }
+
+    return 0;
+}
+
 static void add_device(struct udev_enumerate *udev_enumerate, const char *path)
 {
     struct udev_device *udev_device;
+    char resolved[PATH_MAX];
 
-    udev_device = udev_device_new_from_syspath(udev_enumerate->udev, path);
+    if (!realpath(path, resolved)) {
+        return;
+    }
+
+    if (udev_list_entry_get_by_name(&udev_enumerate->devices, resolved)) {
+        return;
+    }
+
+    udev_device = udev_device_new_from_syspath(udev_enumerate->udev, resolved);
 
     if (!udev_device) {
         return;
@@ -236,7 +292,8 @@ static void add_device(struct udev_enumerate *udev_enumerate, const char *path)
     if (!filter_subsystem(udev_enumerate, udev_device) ||
         !filter_sysname(udev_enumerate, udev_device) ||
         !filter_property(udev_enumerate, udev_device) ||
-        !filter_sysattr(udev_enumerate, udev_device)) {
+        !filter_sysattr(udev_enumerate, udev_device) ||
+        !filter_parent(udev_enumerate, udev_device)) {
         udev_device_unref(udev_device);
         return;
     }
@@ -276,19 +333,121 @@ static int scan_devices(struct udev_enumerate *udev_enumerate, const char *path)
     return 1;
 }
 
+static int scan_class(struct udev_enumerate *udev_enumerate, const char *path)
+{
+    int i, cnt, n;
+    struct dirent **de;
+
+    cnt = scandir(path, &de, filter_dot, NULL);
+
+    if (cnt == -1) {
+        return 0;
+    }
+
+    for (i = 0; i < cnt; i++) {
+        char class_path[PATH_MAX];
+        n = snprintf(class_path, sizeof(class_path), "%s/%s", path, de[i]->d_name);
+
+        if (n > 0 && (size_t)n < sizeof(class_path)) {
+            scan_devices(udev_enumerate, class_path);
+        }
+    }
+
+    for (i = 0; i < cnt; i++) {
+        free(de[i]);
+    }
+
+    free(de);
+    return 1;
+}
+
+static int scan_subtree(struct udev_enumerate *udev_enumerate, const char *path, int depth)
+{
+    int i, cnt;
+    struct dirent **de;
+    struct stat st;
+    size_t path_len;
+
+    if (depth > 32) {
+        return 1;
+    }
+
+    add_device(udev_enumerate, path);
+
+    cnt = scandir(path, &de, filter_dot, NULL);
+
+    if (cnt == -1) {
+        return 0;
+    }
+
+    path_len = strlen(path);
+
+    for (i = 0; i < cnt; i++) {
+        size_t name_len = strlen(de[i]->d_name);
+        size_t total = path_len + 1 + name_len + 1;
+        char *child_path;
+
+        if (total > PATH_MAX) {
+            continue;
+        }
+
+        child_path = malloc(total);
+
+        if (!child_path) {
+            continue;
+        }
+
+        memcpy(child_path, path, path_len);
+        child_path[path_len] = '/';
+        memcpy(child_path + path_len + 1, de[i]->d_name, name_len + 1);
+
+        if (lstat(child_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            scan_subtree(udev_enumerate, child_path, depth + 1);
+        }
+
+        free(child_path);
+    }
+
+    for (i = 0; i < cnt; i++) {
+        free(de[i]);
+    }
+
+    free(de);
+    return 1;
+}
+
 int udev_enumerate_scan_devices(struct udev_enumerate *udev_enumerate)
 {
     const char *path[] = { "/sys/dev/block", "/sys/dev/char", NULL };
+    struct udev_list_entry *list_entry;
     int i;
 
     if (!udev_enumerate) {
         return -1;
     }
 
+    list_entry = udev_list_entry_get_next(&udev_enumerate->parent_match);
+
+    if (list_entry) {
+        while (list_entry) {
+            if (!scan_subtree(udev_enumerate, udev_list_entry_get_name(list_entry), 0)) {
+                return -1;
+            }
+
+            list_entry = udev_list_entry_get_next(list_entry);
+        }
+
+        return 0;
+    }
+
     for (i = 0; path[i]; i++) {
         if (!scan_devices(udev_enumerate, path[i])) {
             return -1;
         }
+    }
+
+    if (!scan_class(udev_enumerate, "/sys/class")) {
+        return -1;
     }
 
     return 0;
@@ -337,6 +496,7 @@ struct udev_enumerate *udev_enumerate_new(struct udev *udev)
     udev_list_entry_init(&udev_enumerate->property_match);
     udev_list_entry_init(&udev_enumerate->sysattr_match);
     udev_list_entry_init(&udev_enumerate->sysname_match);
+    udev_list_entry_init(&udev_enumerate->parent_match);
     udev_list_entry_init(&udev_enumerate->devices);
 
     return udev_enumerate;
@@ -368,6 +528,7 @@ struct udev_enumerate *udev_enumerate_unref(struct udev_enumerate *udev_enumerat
     udev_list_entry_free_all(&udev_enumerate->property_match);
     udev_list_entry_free_all(&udev_enumerate->sysattr_match);
     udev_list_entry_free_all(&udev_enumerate->sysname_match);
+    udev_list_entry_free_all(&udev_enumerate->parent_match);
     udev_list_entry_free_all(&udev_enumerate->devices);
 
     free(udev_enumerate);
