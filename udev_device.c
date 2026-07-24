@@ -540,6 +540,310 @@ static void set_properties_from_props(struct udev_device *udev_device)
     udev_list_entry_add(&udev_device->properties, "ID_PATH", id, 0);
 }
 
+static void set_properties_from_sound(struct udev_device *udev_device)
+{
+    const char *subsystem, *sysname, *syspath;
+    char control[PATH_MAX];
+    int n;
+
+    subsystem = udev_device_get_subsystem(udev_device);
+
+    if (!subsystem || strcmp(subsystem, "sound") != 0) {
+        return;
+    }
+
+    if (udev_device_get_property_value(udev_device, "SOUND_INITIALIZED")) {
+        return;
+    }
+
+    sysname = udev_device_get_sysname(udev_device);
+    syspath = udev_device_get_syspath(udev_device);
+
+    if (!sysname || !syspath) {
+        return;
+    }
+
+    if (strncmp(sysname, "card", 4) == 0 && sysname[4] >= '0' && sysname[4] <= '9') {
+        n = snprintf(control, sizeof(control), "%s/controlC%s", syspath, sysname + 4);
+
+        if (n > 0 && (size_t)n < sizeof(control) && access(control, F_OK) == 0) {
+            udev_list_entry_add(&udev_device->properties, "SOUND_INITIALIZED", "1", 0);
+        }
+    }
+    else if (strncmp(sysname, "controlC", 8) == 0 && sysname[8] >= '0' && sysname[8] <= '9') {
+        udev_list_entry_add(&udev_device->properties, "SOUND_INITIALIZED", "1", 0);
+    }
+}
+
+static void set_properties_from_seat(struct udev_device *udev_device)
+{
+    /*
+     * Single-seat default until PENDING_NAME_property_layer (ADR 0025 item 4)
+     * supplies per-device seat assignment from mdevd hooks.
+     */
+    if (!udev_device_get_property_value(udev_device, "ID_SEAT")) {
+        udev_list_entry_add(&udev_device->properties, "ID_SEAT", "seat0", 0);
+    }
+}
+
+static void set_property_if_unset(struct udev_device *udev_device, const char *key, const char *val)
+{
+    if (!val || val[0] == '\0') {
+        return;
+    }
+
+    if (!udev_device_get_property_value(udev_device, key)) {
+        udev_list_entry_add(&udev_device->properties, key, val, 0);
+    }
+}
+
+static int read_sysfs_attr(const char *dir, const char *attr, char *buf, size_t buflen)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    size_t len, start;
+    FILE *file;
+    int n;
+
+    n = snprintf(path, sizeof(path), "%s/%s", dir, attr);
+
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return 0;
+    }
+
+    file = fopen(path, "r");
+
+    if (!file) {
+        return 0;
+    }
+
+    if (fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(file);
+        return 0;
+    }
+
+    len = fread(buf, 1, buflen - 1, file);
+
+    if (len != buflen - 1 && ferror(file)) {
+        fclose(file);
+        return 0;
+    }
+
+    fclose(file);
+    buf[len] = '\0';
+
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                       buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+        buf[--len] = '\0';
+    }
+
+    start = 0;
+
+    while (buf[start] == ' ' || buf[start] == '\t') {
+        start++;
+    }
+
+    if (start > 0) {
+        memmove(buf, buf + start, len - start + 1);
+        len -= start;
+    }
+
+    return len > 0;
+}
+
+static void sanitize_usb_string(const char *src, char *dst, size_t dstlen)
+{
+    size_t i, j = 0;
+    int prev_sep = 1;
+
+    if (dstlen == 0) {
+        return;
+    }
+
+    for (i = 0; src[i] != '\0' && j + 1 < dstlen; i++) {
+        unsigned char c = (unsigned char)src[i];
+
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '.' || c == '-' || c == '+') {
+            dst[j++] = (char)c;
+            prev_sep = 0;
+        }
+        else if (!prev_sep) {
+            dst[j++] = '_';
+            prev_sep = 1;
+        }
+    }
+
+    while (j > 0 && dst[j - 1] == '_') {
+        j--;
+    }
+
+    dst[j] = '\0';
+}
+
+static void encode_usb_string(const char *src, char *dst, size_t dstlen)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t i, j = 0;
+
+    if (dstlen == 0) {
+        return;
+    }
+
+    for (i = 0; src[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)src[i];
+
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '#' || c == '+' || c == '-' ||
+            c == '.' || c == ':' || c == '=' || c == '@' || c == '_') {
+            if (j + 1 >= dstlen) {
+                break;
+            }
+
+            dst[j++] = (char)c;
+        }
+        else {
+            if (j + 4 >= dstlen) {
+                break;
+            }
+
+            dst[j++] = '\\';
+            dst[j++] = 'x';
+            dst[j++] = hex[c >> 4];
+            dst[j++] = hex[c & 0x0f];
+        }
+    }
+
+    dst[j] = '\0';
+}
+
+static int has_usb_subsystem(const char *dir)
+{
+    char *sub = read_symlink(dir, "subsystem");
+    int ok = (sub && strcmp(sub, "usb") == 0);
+
+    free(sub);
+    return ok;
+}
+
+static void set_properties_from_usb(struct udev_device *udev_device)
+{
+    char dir[PATH_MAX], iface_dir[PATH_MAX];
+    char vendor_id[16] = "", model_id[16] = "", revision[16] = "";
+    char raw_vendor[128] = "", raw_model[128] = "", raw_serial[128] = "";
+    char vendor[128] = "", model[128] = "", serial_short[128] = "";
+    char vendor_enc[256] = "", model_enc[256] = "";
+    char serial[512] = "", iface_num[16] = "";
+    const char *syspath;
+    int found_dev = 0, found_iface = 0;
+    char *pos, *iface_driver;
+    size_t len;
+
+    syspath = udev_device_get_syspath(udev_device);
+
+    if (!syspath) {
+        return;
+    }
+
+    len = strlen(syspath);
+
+    if (len == 0 || len >= sizeof(dir)) {
+        return;
+    }
+
+    memcpy(dir, syspath, len + 1);
+
+    while (1) {
+        if (!found_iface && read_sysfs_attr(dir, "bInterfaceNumber", iface_num, sizeof(iface_num)) &&
+            has_usb_subsystem(dir)) {
+            memcpy(iface_dir, dir, strlen(dir) + 1);
+            found_iface = 1;
+        }
+
+        if (read_sysfs_attr(dir, "idVendor", vendor_id, sizeof(vendor_id)) &&
+            read_sysfs_attr(dir, "idProduct", model_id, sizeof(model_id)) &&
+            has_usb_subsystem(dir)) {
+            found_dev = 1;
+            break;
+        }
+
+        pos = strrchr(dir, '/');
+
+        if (!pos || pos == dir) {
+            break;
+        }
+
+        *pos = '\0';
+
+        if (strcmp(dir, "/sys") == 0 || strcmp(dir, "/sys/devices") == 0) {
+            break;
+        }
+    }
+
+    if (!found_dev) {
+        return;
+    }
+
+    set_property_if_unset(udev_device, "ID_BUS", "usb");
+    set_property_if_unset(udev_device, "ID_VENDOR_ID", vendor_id);
+    set_property_if_unset(udev_device, "ID_MODEL_ID", model_id);
+
+    if (read_sysfs_attr(dir, "bcdDevice", revision, sizeof(revision))) {
+        set_property_if_unset(udev_device, "ID_REVISION", revision);
+    }
+
+    if (read_sysfs_attr(dir, "manufacturer", raw_vendor, sizeof(raw_vendor))) {
+        sanitize_usb_string(raw_vendor, vendor, sizeof(vendor));
+        encode_usb_string(raw_vendor, vendor_enc, sizeof(vendor_enc));
+        set_property_if_unset(udev_device, "ID_VENDOR_ENC", vendor_enc);
+    }
+
+    if (vendor[0] == '\0') {
+        snprintf(vendor, sizeof(vendor), "%s", vendor_id);
+    }
+
+    set_property_if_unset(udev_device, "ID_VENDOR", vendor);
+
+    if (read_sysfs_attr(dir, "product", raw_model, sizeof(raw_model))) {
+        sanitize_usb_string(raw_model, model, sizeof(model));
+        encode_usb_string(raw_model, model_enc, sizeof(model_enc));
+        set_property_if_unset(udev_device, "ID_MODEL_ENC", model_enc);
+    }
+
+    if (model[0] == '\0') {
+        snprintf(model, sizeof(model), "%s", model_id);
+    }
+
+    set_property_if_unset(udev_device, "ID_MODEL", model);
+
+    if (read_sysfs_attr(dir, "serial", raw_serial, sizeof(raw_serial))) {
+        sanitize_usb_string(raw_serial, serial_short, sizeof(serial_short));
+        set_property_if_unset(udev_device, "ID_SERIAL_SHORT", serial_short);
+    }
+
+    if (vendor[0] != '\0' && model[0] != '\0' && serial_short[0] != '\0') {
+        snprintf(serial, sizeof(serial), "%s_%s_%s", vendor, model, serial_short);
+    }
+    else if (vendor[0] != '\0' && model[0] != '\0') {
+        snprintf(serial, sizeof(serial), "%s_%s", vendor, model);
+    }
+    else if (serial_short[0] != '\0') {
+        snprintf(serial, sizeof(serial), "%s", serial_short);
+    }
+
+    set_property_if_unset(udev_device, "ID_SERIAL", serial);
+
+    if (found_iface) {
+        set_property_if_unset(udev_device, "ID_USB_INTERFACE_NUM", iface_num);
+        iface_driver = read_symlink(iface_dir, "driver");
+
+        if (iface_driver) {
+            set_property_if_unset(udev_device, "ID_USB_DRIVER", iface_driver);
+            free(iface_driver);
+        }
+    }
+}
+
 struct udev_device *udev_device_new_from_syspath(struct udev *udev, const char *syspath)
 {
     char *subsystem, *driver, *sysname;
@@ -593,6 +897,9 @@ struct udev_device *udev_device_new_from_syspath(struct udev *udev, const char *
 
     set_properties_from_evdev(udev_device);
     set_properties_from_props(udev_device);
+    set_properties_from_sound(udev_device);
+    set_properties_from_seat(udev_device);
+    set_properties_from_usb(udev_device);
 
     free(driver);
     free(subsystem);
@@ -712,6 +1019,9 @@ struct udev_device *udev_device_new_from_uevent(struct udev *udev, char *buf, si
 
     set_properties_from_props(udev_device);
     set_properties_from_evdev(udev_device);
+    set_properties_from_sound(udev_device);
+    set_properties_from_seat(udev_device);
+    set_properties_from_usb(udev_device);
     return udev_device;
 }
 
