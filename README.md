@@ -93,3 +93,18 @@ around in #kisslinux at libera.chat, but you can also email me or open an issue 
 1. Write a better cross-platform(*nix, maybe macos and windows) device enumeration library.
 2. Convince mainstream apps(libinput, wlroots, ...) to use a new library instead of libudev.
 3. Declare libudev as obsolete library and archive this project.
+
+## Curve Linux (`plugd`) notes
+
+`plugd` is Curve Linux's fork of `libudev-zero` 1.0.5 (ADR 0025, ADR 0037).
+Curve's additions are licensed under `0BSD` (see `COPYING`), while upstream
+code retains its `ISC` license (see `LICENSE`).
+
+- Adds the five ADR 0025 patches (`/sys/class` enumeration, `SOUND_INITIALIZED`
+  on sound cards, `udev_enumerate_add_match_parent`, default `ID_SEAT=seat0`,
+  and basic USB `ID_*` properties from sysfs).
+- Disables `usb.ids` lookup by default (`-Dusb-ids-path=/nonexistent`) per
+  ADR 0025 D15.
+- See `docs/coldplug-and-mdevd.md` for `mdevd -O 4` hotplug/coldplug interplay
+  under `runit` and the `PENDING_NAME_property_layer` placeholder (ADR 0025
+  item 4).
